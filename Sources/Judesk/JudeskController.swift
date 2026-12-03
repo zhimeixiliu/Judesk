@@ -1,0 +1,1124 @@
+import AppKit
+import ApplicationServices
+
+@MainActor
+final class JudeskController: NSObject, NSApplicationDelegate {
+    private enum Mode {
+        case paused, active, restoring
+    }
+
+    private struct OpeningApplication {
+        let token: UUID
+        var pid: pid_t
+        let name: String
+        let slot: Int
+        let deadline: Date
+    }
+
+    private enum OverflowHandling {
+        case fitVisiblePart, minimize
+    }
+
+    private let access = WindowAccess()
+    private let shelf = WindowShelf()
+    private let dropZones = DropZones()
+    private let splitDivider = SplitDivider()
+    private var statusItem: NSStatusItem?
+    private var statusAction: NSMenuItem?
+    private var restoreAction: NSMenuItem?
+    private var timer: Timer?
+    private var observers: [NSObjectProtocol] = []
+    private var mouseMonitor: Any?
+    private var layout: DesktopLayout = .two
+    private var twoColumnRatio: CGFloat = 0.5
+    private var draggingSplit = false
+    private var pendingSplitRatio: CGFloat?
+    private var displayState: DisplayState?
+    private var appliedArea: CGRect?
+    private var columnRatios = ColumnRatios.equal
+    private var minimumWidths: [UUID: CGFloat] = [:]
+    private var viewport: ThreeColumnViewport?
+    private var overflowHandling: [UUID: OverflowHandling] = [:]
+    private var viewportHidden: Set<UUID> = []
+    private var viewportFocus: UUID?
+    private var showsZoneBorders = false
+    private var assignments = SlotAssignments(count: DesktopLayout.two.rawValue)
+    private var navigation = SlotNavigation()
+    private var observedFocus: UUID?
+    private var apps: [RunningApp] = []
+    private var windows: [DeskWindow] = []
+    private var visibleOrder: [UUID] = []
+    private var parked: [UUID] = []
+    private var twoColumnStartupWindows: Set<UUID>?
+    private var replaced: Set<UUID> = []
+    private var rejected: Set<UUID> = []
+    private var mode = Mode.paused
+    private var spaceTransition: DesktopSpaceTransition?
+    private var generation = 0
+    private var scanning = false
+    private var applying = false
+    private var dragging = false
+    private var lastDragPoint: CGPoint?
+    private var pendingRestore = 0
+    private var opening: OpeningApplication?
+    private var queuedDrop: (ShelfTarget, Int)?
+    private var queuedReveal: UUID?
+    private var editingRatios = false
+    private var message: String?
+    private var showShelf = true
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        layout = DesktopLayout(rawValue: UserDefaults.standard.integer(forKey: "desktopLayout")) ?? .two
+        let savedSplit = UserDefaults.standard.double(forKey: "twoColumnRatio")
+        if savedSplit > 0, savedSplit < 1 { twoColumnRatio = savedSplit }
+        if let weights = UserDefaults.standard.array(forKey: "threeColumnRatios") as? [Double],
+           let ratios = ColumnRatios(weights) {
+            columnRatios = ratios
+        }
+        showsZoneBorders = UserDefaults.standard.bool(forKey: "showsZoneBorders")
+        assignments = SlotAssignments(count: layout.rawValue)
+        shelf.onSelectLayout = { [weak self] in self?.selectLayout($0) }
+        shelf.onStartDrag = { [weak self] target in self?.beginDrop(target) ?? false }
+        shelf.onMoveDrag = { [weak self] point in self?.moveDrop(at: point) }
+        shelf.onEndDrag = { [weak self] target, point in
+            guard let self else { return }
+            let slot = self.dropZones.slot(at: point)
+            self.endDrop()
+            if let slot { self.drop(target, into: slot) }
+        }
+        shelf.onClickTarget = { [weak self] target in self?.clickTarget(target) }
+        shelf.onTargetMenu = { [weak self] target in self?.placementMenu(for: target) }
+        splitDivider.onStart = { [weak self] in self?.beginSplit() ?? false }
+        splitDivider.onMove = { [weak self] x in self?.moveSplit(to: x) }
+        splitDivider.onEnd = { [weak self] in self?.endSplit() }
+        configureMenu()
+        displayState = currentDisplayState()
+
+        let workspace = NSWorkspace.shared.notificationCenter
+        observers.append(workspace.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.activeSpaceChanged() }
+        })
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.displayChanged() }
+        })
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            MainActor.assumeIsolated {
+                let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
+                self?.selectSlot(at: point)
+            }
+        }
+
+        timer = Timer(timeInterval: 0.8, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+        if let timer { RunLoop.main.add(timer, forMode: .common) }
+        render()
+        refresh()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        timer?.invalidate()
+        if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+        generation += 1
+        mode = .restoring
+        splitDivider.hide()
+        dropZones.hide()
+        access.restore { failures in
+            if failures > 0 {
+                NSLog("Judesk could not fully restore %d windows before quitting.", failures)
+            }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    private var display: NSScreen? { NSScreen.screens.first }
+
+    private var area: CGRect? {
+        guard let screen = display else { return nil }
+        let visible = screen.visibleFrame
+        return DesktopLayout.workArea(in: visible, below: WindowShelf.frame(in: visible))
+    }
+
+    private func toAccessibility(_ frame: CGRect) -> CGRect {
+        CGRect(x: frame.minX, y: (display?.frame.maxY ?? frame.maxY) - frame.maxY,
+               width: frame.width, height: frame.height)
+    }
+
+    private func currentDisplayState() -> DisplayState {
+        let screens = NSScreen.screens
+        let displays = screens.map { screen in
+            DisplayState.Display(
+                id: (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value,
+                frame: screen.frame, scale: screen.backingScaleFactor
+            )
+        }
+        // Only the first screen has a meaningful position in the list.
+        let ordered = Array(displays.prefix(1)) + displays.dropFirst().sorted { ($0.id ?? 0) < ($1.id ?? 0) }
+        let workArea = screens.first.flatMap { screen in
+            let visible = screen.visibleFrame
+            return DesktopLayout.workArea(in: visible, below: WindowShelf.frame(in: visible))
+        }
+        return DisplayState(displays: ordered, workArea: workArea)
+    }
+
+    private func configureMenu() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: "Judesk")
+        item.button?.toolTip = "Judesk"
+        item.button?.setAccessibilityLabel("Judesk")
+        let menu = NSMenu()
+        let action = NSMenuItem(title: "开始管理桌面", action: #selector(toggleWorkspace), keyEquivalent: "")
+        action.target = self
+        menu.addItem(action)
+        let restore = NSMenuItem(title: "重试恢复原窗口", action: #selector(retryRestore), keyEquivalent: "")
+        restore.target = self
+        menu.addItem(restore)
+        let visibility = NSMenuItem(title: "显示或隐藏应用栏", action: #selector(toggleShelf), keyEquivalent: "")
+        visibility.target = self
+        menu.addItem(visibility)
+
+        let settings = NSMenuItem(title: "设置", action: nil, keyEquivalent: "")
+        let preferences = NSMenu(title: "设置")
+        let equalColumns = NSMenuItem(title: "双栏归中", action: #selector(centerTwoColumns), keyEquivalent: "")
+        equalColumns.target = self
+        equalColumns.toolTip = "切换到等宽的左右双栏"
+        preferences.addItem(equalColumns)
+        let borders = NSMenuItem(title: "显示窗口区框线", action: #selector(toggleZoneBorders(_:)), keyEquivalent: "")
+        borders.target = self
+        borders.state = showsZoneBorders ? .on : .off
+        preferences.addItem(borders)
+        let ratios = NSMenuItem(title: "三栏比例…", action: #selector(editColumnRatios), keyEquivalent: "")
+        ratios.target = self
+        preferences.addItem(ratios)
+        settings.submenu = preferences
+        menu.addItem(settings)
+
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "退出 Judesk", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        item.menu = menu
+        statusItem = item
+        statusAction = action
+        restoreAction = restore
+    }
+
+    @objc private func toggleZoneBorders(_ item: NSMenuItem) {
+        showsZoneBorders.toggle()
+        UserDefaults.standard.set(showsZoneBorders, forKey: "showsZoneBorders")
+        item.state = showsZoneBorders ? .on : .off
+        render()
+    }
+
+    @objc private func centerTwoColumns() {
+        selectLayout(.two, reason: .centerSplit)
+    }
+
+    @objc private func editColumnRatios() {
+        guard !dragging, !applying, opening == nil, mode != .restoring, spaceTransition == nil else { return }
+        editingRatios = true
+        defer { editingRatios = false }
+        let field = NSTextField(string: columnRatios.text)
+        field.frame.size = NSSize(width: 240, height: 24)
+        field.placeholderString = "30 : 40 : 30"
+        let alert = NSAlert()
+        alert.messageText = "三栏比例"
+        alert.informativeText = "输入左栏、中栏、右栏的三个正数，以冒号分隔。"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = field
+
+        NSApp.activate()
+        while alert.runModal() == .alertFirstButtonReturn {
+            guard let ratios = ColumnRatios(text: field.stringValue.replacingOccurrences(of: "：", with: ":")) else {
+                alert.informativeText = "请输入三个用冒号分隔的正数，例如 30 : 40 : 30。"
+                continue
+            }
+            guard ratios != columnRatios else { return }
+            if mode == .active, layout == .three, let area {
+                apply(assignments, layout: .three, in: area, reason: .ratios(ratios))
+            } else {
+                storeColumnRatios(ratios)
+            }
+            return
+        }
+    }
+
+    private func storeColumnRatios(_ ratios: ColumnRatios) {
+        columnRatios = ratios
+        UserDefaults.standard.set(ratios.weights, forKey: "threeColumnRatios")
+    }
+
+    @objc private func toggleShelf() {
+        showShelf.toggle()
+        if showShelf {
+            render()
+        } else {
+            shelf.hide()
+        }
+    }
+
+    @objc private func toggleWorkspace() {
+        switch mode {
+        case .restoring:
+            return
+        case .active:
+            pause()
+        case .paused:
+            guard AXIsProcessTrusted() else {
+                let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+                _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                    NSWorkspace.shared.open(url)
+                }
+                message = nil
+                render()
+                return
+            }
+            guard area != nil else { return }
+            generation += 1
+            mode = .active
+            displayState = currentDisplayState()
+            appliedArea = nil
+            assignments = SlotAssignments(count: layout.rawValue)
+            navigation = SlotNavigation()
+            observedFocus = nil
+            parked = []
+            twoColumnStartupWindows = nil
+            replaced = []
+            rejected = []
+            message = nil
+            render()
+            refresh()
+        }
+    }
+
+    @objc private func retryRestore() {
+        if mode == .paused, pendingRestore > 0 { pause() }
+    }
+
+    private func desktopChanged(_ description: String) {
+        endDrop()
+        if mode == .active {
+            pause(reason: description)
+        } else {
+            render()
+        }
+    }
+
+    private func activeSpaceChanged() {
+        guard mode == .active else {
+            render()
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if spaceTransition == nil {
+            suspendForSpaceChange(at: now)
+        } else {
+            spaceTransition?.spaceChanged(at: now)
+        }
+        refresh()
+    }
+
+    private func suspendForSpaceChange(at time: TimeInterval) {
+        let visible = windows.compactMap { window -> (UUID, DesktopWindowIdentity)? in
+            guard let number = window.windowNumber else { return nil }
+            return (window.id, DesktopWindowIdentity(number: number, pid: window.app.pid, frame: window.frame))
+        }
+        let assigned = visible.filter { assignments.ids.contains($0.0) }.map { $0.1 }
+        let anchors = assigned.isEmpty ? visible.map { $0.1 } : assigned
+        spaceTransition = DesktopSpaceTransition(anchors: anchors, at: time)
+        opening = nil
+        queuedDrop = nil
+        queuedReveal = nil
+        cancelSplit()
+        endDrop()
+        render()
+    }
+
+    private func updatePresentation(_ presentation: DesktopPresentation) {
+        guard mode == .active else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if presentation.fullscreen, spaceTransition == nil { suspendForSpaceChange(at: now) }
+        switch spaceTransition?.observe(presentation, at: now) {
+        case .resume:
+            spaceTransition = nil
+            displayState = currentDisplayState()
+            render()
+            refresh()
+        case .pause:
+            pause(reason: "已暂停 · macOS 桌面已切换")
+        default:
+            break
+        }
+    }
+
+    private func displayChanged() {
+        let current = currentDisplayState()
+        let action = displayState.map { current.action(after: $0, layout: layout) } ?? .keep
+        let sameDisplays = displayState?.displays == current.displays
+        displayState = current
+        guard mode == .active else {
+            render()
+            return
+        }
+        if spaceTransition != nil, sameDisplays { return }
+        switch action {
+        case .keep:
+            return
+        case .reflow:
+            cancelSplit()
+            endDrop()
+            refresh()
+        case .pause:
+            desktopChanged("已暂停 · 屏幕配置已变化")
+        }
+    }
+
+    private func pause(reason: String? = nil) {
+        guard mode != .restoring else { return }
+        generation += 1
+        let request = generation
+        mode = .restoring
+        spaceTransition = nil
+        opening = nil
+        queuedDrop = nil
+        queuedReveal = nil
+        message = nil
+        cancelSplit()
+        endDrop()
+        render()
+        access.restore { [weak self] failures in
+            guard let self, self.generation == request else { return }
+            self.mode = .paused
+            self.appliedArea = nil
+            self.assignments = SlotAssignments(count: self.layout.rawValue)
+            self.parked = []
+            self.twoColumnStartupWindows = nil
+            self.replaced = []
+            self.rejected = []
+            self.minimumWidths = [:]
+            self.viewport = nil
+            self.overflowHandling = [:]
+            self.viewportHidden = []
+            self.viewportFocus = nil
+            self.pendingRestore = failures
+            self.message = failures == 0 ? reason : "有 \(failures) 个窗口尚未恢复"
+            self.render()
+            self.refresh()
+        }
+    }
+
+    private func selectLayout(_ choice: DesktopLayout, reason: ApplyReason = .layoutChange) {
+        let centering = reason.centersSplit
+        guard choice != layout || centering, !applying, !dragging, !draggingSplit, !editingRatios,
+              opening == nil, queuedDrop == nil, mode != .restoring, spaceTransition == nil else { return }
+        if mode == .active {
+            guard let area else { return }
+            var proposed = assignments
+            if choice != layout {
+                proposed.resize(to: choice.rawValue)
+                if !centering { rejected = [] }
+                fill(&proposed)
+            }
+            apply(proposed, layout: choice, in: area, reason: reason)
+        } else {
+            commitLayout(choice)
+            assignments.resize(to: choice.rawValue)
+            if centering { storeTwoColumnRatio(0.5) }
+            render()
+        }
+    }
+
+    private func storeTwoColumnRatio(_ ratio: CGFloat) {
+        guard ratio != twoColumnRatio else { return }
+        twoColumnRatio = ratio
+        UserDefaults.standard.set(Double(ratio), forKey: "twoColumnRatio")
+    }
+
+    private func commitLayout(_ choice: DesktopLayout) {
+        layout = choice
+        UserDefaults.standard.set(choice.rawValue, forKey: "desktopLayout")
+    }
+
+    private func refresh() {
+        guard mode != .restoring, !scanning, !applying, !dragging, !draggingSplit, !editingRatios else { return }
+        guard AXIsProcessTrusted() else {
+            if mode == .active { pause(reason: "辅助功能权限已关闭") } else { render() }
+            return
+        }
+        guard let screen = display else {
+            if mode == .active { pause(reason: "已暂停 · 屏幕配置已变化") } else { render() }
+            return
+        }
+
+        let scope: WindowScanScope = if spaceTransition != nil {
+            .presentation
+        } else {
+            mode == .active ? .managedDesktop : .allWindows
+        }
+        let workspace = NSWorkspace.shared
+        let candidates = scope == .presentation ? [] : workspace.runningApplications.compactMap { app -> RunningApp? in
+            guard app.activationPolicy == .regular, !app.isTerminated, app.processIdentifier != getpid(),
+                  app.bundleIdentifier?.lowercased().contains("kiwidesk") != true else { return nil }
+            return RunningApp(pid: app.processIdentifier, name: app.localizedName ?? "应用", hidden: app.isHidden)
+        }.sorted { lhs, rhs in
+            lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+        let request = generation
+        scanning = true
+        access.scan(candidates, on: toAccessibility(screen.frame),
+                    foreground: workspace.frontmostApplication?.processIdentifier, scope: scope) { [weak self] result in
+            guard let self else { return }
+            self.scanning = false
+            guard self.generation == request, self.mode != .restoring else { return }
+            switch result {
+            case let .windows(scan):
+                if self.spaceTransition == nil { self.update(scan) }
+            case let .presentation(presentation):
+                self.updatePresentation(presentation)
+            }
+        }
+    }
+
+    private func update(_ result: WindowScan) {
+        let pids = Set(result.apps.map(\.pid))
+        let stale = windows.filter { pids.contains($0.app.pid) && !result.observedApps.contains($0.app.pid) }
+        let known = Set(result.windows.map(\.id) + stale.map(\.id))
+        apps = result.apps
+        windows = result.windows + stale
+        visibleOrder = result.visibleOrder
+        navigation.retain(known)
+        parked.removeAll { !known.contains($0) }
+        if layout == .two {
+            let restored = Set(result.windows.lazy.filter { !$0.minimized }.map(\.id))
+            parked.removeAll(where: restored.contains)
+        }
+        replaced.formIntersection(known)
+        rejected.formIntersection(known)
+        minimumWidths = minimumWidths.filter { known.contains($0.key) }
+        guard mode == .active, !dragging, !draggingSplit, !applying, !editingRatios, let area else {
+            render()
+            return
+        }
+        updateFocusedSlot()
+        if let opening {
+            let candidate = visibleOrder.first { id in
+                result.windows.contains { $0.id == id && $0.app.pid == opening.pid && $0.supportsPlacement }
+            }
+            if let candidate {
+                self.opening = nil
+                place(candidate, into: opening.slot)
+            } else if Date() >= opening.deadline {
+                self.opening = nil
+                message = "「\(opening.name)」没有在当前桌面打开可用窗口"
+                render()
+            }
+            return
+        }
+
+        let available = Set(result.windows.filter {
+            (!$0.minimized || viewportHidden.contains($0.id)) && !$0.app.hidden && !rejected.contains($0.id)
+        }
+            .map(\.id) + stale.map(\.id))
+        var proposed = assignments
+        proposed.retain(available)
+        if layout == .two, appliedArea == nil, twoColumnStartupWindows == nil {
+            twoColumnStartupWindows = Set(visibleOrder)
+        }
+        let pool = AutomaticWindowPool(
+            layout: layout, visible: visibleOrder, parked: parked, startupWindows: twoColumnStartupWindows,
+            replaced: replaced
+        )
+        fill(&proposed, order: pool.fillOrder)
+        apply(proposed, layout: layout, in: area, reason: .automatic(visibleToPark: pool.visibleToPark))
+    }
+
+    private func fill(_ slots: inout SlotAssignments, order: [UUID]? = nil) {
+        let byID = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, $0) })
+        let order = order ?? (visibleOrder + parked.filter { !visibleOrder.contains($0) })
+        let all = windows.map { WindowChoice(id: $0.id, app: $0.app.pid) }
+        let choices = order.compactMap { id -> WindowChoice? in
+            guard let window = byID[id], window.supportsPlacement, !window.app.hidden,
+                  !rejected.contains(id), !replaced.contains(id) else { return nil }
+            return WindowChoice(id: id, app: window.app.pid)
+        }
+        slots.fill(from: choices, preferred: all)
+    }
+
+    private enum ApplyReason {
+        case automatic(visibleToPark: [UUID])
+        case layoutChange, drop(UUID), reveal(UUID), ratios(ColumnRatios)
+        case splitResize(CGFloat), centerSplit
+
+        var centersSplit: Bool {
+            if case .centerSplit = self { return true }
+            return false
+        }
+
+        var requestedSplit: CGFloat? {
+            if case let .splitResize(ratio) = self { return ratio }
+            return nil
+        }
+
+        var focusedWindow: UUID? {
+            switch self {
+            case let .drop(id), let .reveal(id): id
+            default: nil
+            }
+        }
+
+        var incomingWindow: UUID? {
+            if case let .drop(id) = self { return id }
+            return nil
+        }
+    }
+
+    private struct LayoutAttempt {
+        var widths: [UUID: CGFloat] = [:]
+        var overflow: [UUID: OverflowHandling] = [:]
+        var measured: Set<UUID> = []
+    }
+
+    private struct Arrangement {
+        let frames: [CGRect]
+        var viewport: ThreeColumnViewport?
+        var hidden: Set<UUID> = []
+        var fitted: Set<UUID> = []
+    }
+
+    private func arrange(
+        _ slots: SlotAssignments, layout choice: DesktopLayout, in area: CGRect,
+        ratios: ColumnRatios, splitRatio: CGFloat, reason: ApplyReason, attempt: LayoutAttempt
+    ) -> Arrangement {
+        guard choice == .three else { return Arrangement(frames: twoColumnFrames(in: area, ratio: splitRatio)) }
+        let widths = slots.ids.map { id in
+            id.flatMap { attempt.widths[$0] }.map { min($0, area.width) } ?? 0
+        }
+        let focus = (reason.focusedWindow ?? viewportFocus).flatMap { slots.ids.firstIndex(of: $0) }
+        let alignToBase = reason.incomingWindow != nil || ratios != columnRatios || viewport?.area != area
+        let plan = ThreeColumnViewport(area: area, ratios: ratios, minimumWidths: widths,
+                                       previousOffset: viewport?.offset ?? 0, revealing: focus,
+                                       alignToBase: alignToBase)
+        var result = Arrangement(frames: plan.frames, viewport: plan)
+        let neighboringScreens = NSScreen.screens.dropFirst().map(\.frame)
+        for (index, id) in slots.ids.enumerated() {
+            guard let id else { continue }
+            let frame = plan.frames[index]
+            let visible = frame.intersection(area)
+            if visible.isEmpty || attempt.overflow[id] == .minimize || (attempt.widths[id] ?? 0) > area.width {
+                result.hidden.insert(id)
+            } else if attempt.overflow[id] == .fitVisiblePart ||
+                      neighboringScreens.contains(where: { !frame.intersection($0).isEmpty }) {
+                if visible.width < (attempt.widths[id] ?? 0) {
+                    result.hidden.insert(id)
+                } else {
+                    result.fitted.insert(id)
+                }
+            }
+        }
+        return result
+    }
+
+    private func apply(
+        _ proposed: SlotAssignments, layout choice: DesktopLayout, in area: CGRect,
+        reason: ApplyReason, retry: LayoutAttempt? = nil
+    ) {
+        guard spaceTransition == nil else { return }
+        let byID = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, $0) })
+        let selected = Set(proposed.ids.compactMap { $0 })
+        let incoming = reason.incomingWindow
+        let focused = reason.focusedWindow
+        let ratios: ColumnRatios
+        if case let .ratios(newRatios) = reason { ratios = newRatios } else { ratios = columnRatios }
+        var attempt = retry ?? LayoutAttempt(widths: minimumWidths)
+        if retry == nil, let incoming, !assignments.ids.contains(incoming) || proposed == assignments {
+            attempt.widths.removeValue(forKey: incoming)
+        }
+        let splitResize = reason.requestedSplit != nil || reason.centersSplit
+        var splitRatio: CGFloat = reason.centersSplit ? 0.5 : twoColumnRatio
+        if let requested = reason.requestedSplit {
+            guard let width = allowedSplitWidth(requested, in: area, slots: proposed, minimums: attempt.widths) else {
+                message = "两侧窗口已达到最小宽度"
+                render()
+                return
+            }
+            splitRatio = width / area.width
+        }
+        var arrangement = arrange(proposed, layout: choice, in: area, ratios: ratios, splitRatio: splitRatio,
+                                  reason: reason, attempt: attempt)
+        if retry == nil, case .automatic = reason, arrangement.viewport == viewport, proposed == assignments {
+            attempt.overflow = overflowHandling
+            arrangement = arrange(proposed, layout: choice, in: area, ratios: ratios, splitRatio: splitRatio,
+                                  reason: reason, attempt: attempt)
+        }
+        if let focused, (attempt.widths[focused] ?? 0) > area.width {
+            message = "「\(byID[focused]?.app.name ?? "应用")」的最小窗口宽度超过当前显示器"
+            render()
+            return
+        }
+        let shelfTop = choice == .two && showShelf
+            ? display.map { toAccessibility(WindowShelf.frame(in: $0.visibleFrame)).minY }
+            : nil
+        let sameSplit = splitResize && layout == .two && appliedArea == area &&
+            arrangement.frames == twoColumnFrames(in: area)
+        let placements = proposed.ids.enumerated().compactMap { index, id -> WindowPlacement? in
+            guard !sameSplit, let id, let window = byID[id], !arrangement.hidden.contains(id) else { return nil }
+            if choice == .two, let incoming, incoming != id { return nil }
+            let frame = arrangement.frames[index]
+            let goal = toAccessibility(arrangement.fitted.contains(id) ? frame.intersection(area) : frame)
+            if !splitResize && !window.minimized {
+                if window.frame.matchesPlacement(goal, tolerance: 1) { return nil }
+                if case .automatic = reason, assignments.ids[index] == id,
+                   appliedArea == area, arrangement.viewport == viewport,
+                   window.frame.matchesPlacement(goal) || window.frame.fitsInsidePlacement(goal) ||
+                   shelfTop.map({ window.frame.fitsBehindShelf(in: goal, shelfTop: $0) }) == true { return nil }
+            }
+            return WindowPlacement(
+                id: id, frame: goal, detectsMinimumWidth: choice == .three || splitResize, shelfTop: shelfTop,
+                adaptsPosition: splitResize || (choice == .two && appliedArea != nil && appliedArea != area &&
+                                               assignments.ids.contains(id))
+            )
+        }.sorted { lhs, rhs in
+            if splitResize {
+                return splitRatio > twoColumnRatio ? lhs.frame.minX > rhs.frame.minX : lhs.frame.minX < rhs.frame.minX
+            }
+            return lhs.id == focused && rhs.id != focused
+        }
+
+        let formerOccupants = assignments.ids.compactMap { $0 }.filter { !selected.contains($0) }
+        let formerFrames = formerOccupants.compactMap { byID[$0]?.frame }
+        let coveringPeers = placements.filter { placement in
+            incoming != nil && placement.id != incoming &&
+            formerFrames.contains { $0.intersects(placement.frame.insetBy(dx: 4, dy: 4)) }
+        }.map(\.id)
+        let growingWindows = splitResize && layout == .two
+            ? windowsCoveringReplacedWindows(placements, in: area, byID: byID) : []
+        let displaced: [UUID]
+        switch reason {
+        case let .automatic(visibleToPark):
+            displaced = visibleToPark.filter { id in
+                !selected.contains(id) && !rejected.contains(id) && byID[id]?.supportsPlacement == true
+            }
+        case .drop, .splitResize:
+            displaced = []
+        case .layoutChange, .reveal, .ratios, .centerSplit:
+            displaced = formerOccupants
+        }
+        let suppress = displaced + arrangement.hidden.filter { byID[$0]?.minimized == false }
+
+        let request = generation
+        let finish: (Result<Void, LayoutFailure>) -> Void = { [weak self] result in
+            guard let self else { return }
+            self.applying = false
+            guard self.generation == request, self.mode == .active else { return }
+            defer {
+                if self.dragging, let point = self.lastDragPoint {
+                    self.moveDrop(at: point)
+                }
+                self.drainSplit()
+                self.drainDrop()
+            }
+            switch result {
+            case .success:
+                if choice != self.layout {
+                    if let focus = self.observedFocus, let slot = proposed.ids.firstIndex(of: focus) {
+                        self.navigation.select(slot, in: choice)
+                    }
+                    self.observedFocus = nil
+                    self.commitLayout(choice)
+                }
+                if ratios != self.columnRatios { self.storeColumnRatios(ratios) }
+                if splitResize {
+                    self.storeTwoColumnRatio(splitRatio)
+                    self.message = nil
+                    self.access.raiseWindows(growingWindows)
+                }
+                self.assignments = proposed
+                self.navigation.record(proposed, in: choice)
+                self.appliedArea = area
+                self.twoColumnStartupWindows = nil
+                self.viewport = arrangement.viewport
+                self.viewportHidden = arrangement.hidden
+                self.overflowHandling = attempt.overflow.filter { selected.contains($0.key) }
+                self.minimumWidths = attempt.widths.filter { selected.contains($0.key) }
+                self.viewportFocus = choice == .three ? (focused ?? self.viewportFocus) : nil
+                self.parked.removeAll { selected.contains($0) || suppress.contains($0) }
+                self.parked.insert(contentsOf: displaced, at: 0)
+                if let incoming {
+                    self.replaced.formUnion(formerOccupants)
+                    self.replaced.remove(incoming)
+                }
+                if let focused {
+                    self.message = nil
+                    self.focus(focused, after: coveringPeers)
+                }
+                if case .ratios = reason { self.message = nil }
+            case let .failure(failure):
+                guard self.spaceTransition == nil else { return }
+                if let requested = reason.requestedSplit, let minimum = failure.requiredWidth,
+                   !failure.restoring, AXIsProcessTrusted() {
+                    var next = attempt
+                    if minimum > (next.widths[failure.id] ?? 0), next.measured.insert(failure.id).inserted {
+                        next.widths[failure.id] = minimum
+                        if self.allowedSplitWidth(requested, in: area, slots: proposed, minimums: next.widths) != nil {
+                            self.apply(proposed, layout: choice, in: area, reason: reason, retry: next)
+                            return
+                        }
+                    }
+                }
+                if choice == .three, !failure.restoring, AXIsProcessTrusted(),
+                   let slot = proposed.ids.firstIndex(of: failure.id) {
+                    let frame = arrangement.frames[slot]
+                    var next = attempt
+                    if let width = failure.requiredWidth, width > frame.width, width <= area.width,
+                       next.measured.insert(failure.id).inserted {
+                        next.widths[failure.id] = width
+                        next.overflow = [:]
+                        self.apply(proposed, layout: choice, in: area, reason: reason, retry: next)
+                        return
+                    }
+                    if failure.id != focused, !area.contains(frame) {
+                        next.overflow[failure.id] = arrangement.fitted.contains(failure.id) ? .minimize : .fitVisiblePart
+                        self.apply(proposed, layout: choice, in: area, reason: reason, retry: next)
+                        return
+                    }
+                    if let width = failure.requiredWidth, width > area.width {
+                        if case .automatic = reason, self.assignments.ids.contains(failure.id) {
+                            next.widths[failure.id] = width
+                            self.apply(proposed, layout: choice, in: area, reason: reason, retry: next)
+                            return
+                        }
+                        self.message = "「\(failure.name)」的最小窗口宽度超过当前显示器"
+                    } else {
+                        self.message = failure.message
+                    }
+                } else if reason.centersSplit, failure.requiredWidth != nil {
+                    self.message = "「\(failure.name)」的最小宽度超过半屏，无法等宽"
+                } else {
+                    self.message = failure.message
+                }
+                switch reason {
+                case .automatic:
+                    self.rejected.insert(failure.id)
+                case .layoutChange where !failure.restoring && AXIsProcessTrusted():
+                    if self.rejected.insert(failure.id).inserted {
+                        var fallback = proposed
+                        fallback.retain(Set(selected.subtracting([failure.id])))
+                        self.fill(&fallback)
+                        self.apply(fallback, layout: choice, in: area, reason: .layoutChange)
+                        return
+                    }
+                default:
+                    break
+                }
+            }
+            self.render()
+        }
+
+        if placements.isEmpty && suppress.isEmpty {
+            finish(.success(()))
+        } else {
+            applying = true
+            access.apply(placements, suppress: suppress, replacing: incoming != nil, completion: finish)
+            render()
+        }
+    }
+
+    private func canUse(_ target: ShelfTarget) -> Bool {
+        guard mode == .active, spaceTransition == nil else { return false }
+        switch target {
+        case let .window(id):
+            return windows.contains { $0.id == id && $0.supportsPlacement && !$0.app.hidden }
+        case let .application(pid):
+            return apps.contains { $0.pid == pid }
+        }
+    }
+
+    private func drop(_ target: ShelfTarget, into slot: Int) {
+        guard canUse(target), assignments.ids.indices.contains(slot) else { return }
+        if applying {
+            queuedDrop = (target, slot)
+            return
+        }
+        opening = nil
+        switch target {
+        case let .window(id): place(id, into: slot)
+        case let .application(pid): openApplication(pid, into: slot)
+        }
+    }
+
+    private func drainDrop() {
+        guard !applying, !dragging, !draggingSplit, opening == nil else { return }
+        if let (target, slot) = queuedDrop {
+            queuedDrop = nil
+            drop(target, into: slot)
+        } else if let id = queuedReveal {
+            queuedReveal = nil
+            reveal(id)
+        }
+    }
+
+    private func openApplication(_ pid: pid_t, into slot: Int) {
+        guard let app = NSRunningApplication(processIdentifier: pid), let url = app.bundleURL else {
+            message = "无法打开此应用的窗口"
+            render()
+            return
+        }
+        let token = UUID()
+        let name = app.localizedName ?? "应用"
+        opening = OpeningApplication(token: token, pid: pid, name: name, slot: slot, deadline: Date().addingTimeInterval(6))
+        message = "正在打开「\(name)」…"
+        render()
+        if app.isHidden { app.unhide() }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { [weak self] application, error in
+            let newPID = application?.processIdentifier
+            DispatchQueue.main.async {
+                guard let self, self.opening?.token == token else { return }
+                if let newPID, error == nil {
+                    self.opening?.pid = newPID
+                    self.refresh()
+                } else {
+                    self.opening = nil
+                    self.message = "无法打开「\(name)」的窗口"
+                    self.render()
+                }
+            }
+        }
+    }
+
+    private func place(_ id: UUID, into slot: Int) {
+        guard canUse(.window(id)), assignments.ids.indices.contains(slot), let area else { return }
+        var proposed = assignments
+        proposed.place(id, into: slot)
+        rejected.remove(id)
+        apply(proposed, layout: layout, in: area, reason: .drop(id))
+    }
+
+    private func clickTarget(_ target: ShelfTarget) {
+        guard canUse(target) else { return }
+        let id: UUID?
+        switch target {
+        case let .window(window):
+            if assignments.ids.contains(window) {
+                reveal(window)
+                return
+            }
+            id = window
+        case .application:
+            id = nil
+        }
+        drop(target, into: navigation.destination(for: id, in: layout))
+    }
+
+    private func placementMenu(for target: ShelfTarget) -> NSMenu? {
+        guard canUse(target) else { return nil }
+        let menu = NSMenu()
+        for (index, name) in layout.names.enumerated() {
+            let item = NSMenuItem(title: "放到\(name)", action: #selector(placeFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            item.representedObject = target
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    @objc private func placeFromMenu(_ item: NSMenuItem) {
+        guard let target = item.representedObject as? ShelfTarget else { return }
+        drop(target, into: item.tag)
+    }
+
+    private func focus(_ id: UUID, after peers: [UUID] = []) {
+        guard spaceTransition == nil else { return }
+        if let slot = assignments.ids.firstIndex(of: id) { navigation.select(slot, in: layout) }
+        access.raise(id, after: peers) { [weak self] pid in
+            guard let self, self.mode == .active, self.spaceTransition == nil else { return }
+            NSRunningApplication(processIdentifier: pid)?.activate(options: [])
+        }
+    }
+
+    private func selectSlot(at point: CGPoint) {
+        guard mode == .active, spaceTransition == nil, !dragging, let area, area.contains(point),
+              let slot = workspaceFrames(in: area).firstIndex(where: { $0.contains(point) }) else { return }
+        navigation.select(slot, in: layout)
+    }
+
+    private func updateFocusedSlot() {
+        let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let foregroundWindows = Set(windows.lazy.filter { $0.app.pid == foreground }.map(\.id))
+        let frontmost = visibleOrder.first(where: foregroundWindows.contains)
+        guard frontmost != observedFocus else { return }
+        if let frontmost, let slot = assignments.ids.firstIndex(of: frontmost) {
+            observedFocus = frontmost
+            navigation.select(slot, in: layout)
+        } else {
+            observedFocus = nil
+        }
+    }
+
+    private func workspaceFrames(in area: CGRect) -> [CGRect] {
+        if let viewport, viewport.area == area { return viewport.frames }
+        return layout == .three ? columnRatios.frames(in: area) : twoColumnFrames(in: area)
+    }
+
+    private func windowsCoveringReplacedWindows(
+        _ placements: [WindowPlacement], in area: CGRect, byID: [UUID: DeskWindow]
+    ) -> [UUID] {
+        guard let firstPane = visibleOrder.firstIndex(where: { assignments.ids.contains($0) }) else { return [] }
+        let previous = twoColumnFrames(in: area).map(toAccessibility)
+        return placements.compactMap { placement in
+            guard let slot = assignments.ids.firstIndex(of: placement.id),
+                  placement.frame.width > previous[slot].width,
+                  let rank = visibleOrder.firstIndex(of: placement.id), rank > firstPane else { return nil }
+            let coversPrevious = visibleOrder[(firstPane + 1)..<rank].contains { id in
+                replaced.contains(id) && byID[id].map {
+                    !$0.frame.intersects(previous[slot].insetBy(dx: 4, dy: 4)) &&
+                    $0.frame.intersects(placement.frame.insetBy(dx: 4, dy: 4))
+                } == true
+            }
+            return coversPrevious ? placement.id : nil
+        }
+    }
+
+    private func twoColumnFrames(in area: CGRect, ratio: CGFloat? = nil) -> [CGRect] {
+        let width = SplitDividerGeometry.leftWidth(for: ratio ?? twoColumnRatio, in: area.width) ?? area.width / 2
+        return DesktopLayout.two.frames(in: area, leftRatio: width / area.width)
+    }
+
+    private func allowedSplitWidth(
+        _ ratio: CGFloat, in area: CGRect, slots: SlotAssignments, minimums: [UUID: CGFloat]
+    ) -> CGFloat? {
+        let left = slots.ids[0].flatMap { minimums[$0] } ?? 0
+        let right = slots.ids[1].flatMap { minimums[$0] } ?? 0
+        return SplitDividerGeometry.leftWidth(for: ratio, in: area.width, minimumLeft: left, minimumRight: right)
+    }
+
+    private func beginSplit() -> Bool {
+        guard mode == .active, spaceTransition == nil, layout == .two, let area, appliedArea == area, !applying, !dragging,
+              !editingRatios, opening == nil else { return false }
+        draggingSplit = true
+        return true
+    }
+
+    private func moveSplit(to x: CGFloat) {
+        guard draggingSplit, let area else { return }
+        pendingSplitRatio = (x - area.minX) / area.width
+        drainSplit()
+    }
+
+    private func drainSplit() {
+        guard mode == .active, layout == .two, !applying, let ratio = pendingSplitRatio, let area else { return }
+        pendingSplitRatio = nil
+        apply(assignments, layout: .two, in: area, reason: .splitResize(ratio))
+    }
+
+    private func endSplit() {
+        draggingSplit = false
+        drainSplit()
+        refresh()
+    }
+
+    private func cancelSplit() {
+        draggingSplit = false
+        pendingSplitRatio = nil
+        splitDivider.cancelDrag()
+    }
+
+    private func reveal(_ id: UUID) {
+        guard mode == .active, let slot = assignments.ids.firstIndex(of: id) else { return }
+        guard layout == .three, let area else {
+            focus(id)
+            return
+        }
+        if applying || opening != nil {
+            queuedReveal = id
+        } else if let viewport, viewport.area == area, area.contains(viewport.frames[slot]), !viewportHidden.contains(id) {
+            viewportFocus = id
+            focus(id)
+        } else {
+            apply(assignments, layout: .three, in: area, reason: .reveal(id))
+        }
+    }
+
+    private func beginDrop(_ target: ShelfTarget) -> Bool {
+        guard canUse(target), area != nil, !draggingSplit else { return false }
+        opening = nil
+        message = nil
+        dragging = true
+        dropZones.beginDrag()
+        return true
+    }
+
+    private func moveDrop(at point: CGPoint) {
+        lastDragPoint = point
+        dropZones.highlight(at: point)
+    }
+
+    private func endDrop() {
+        dropZones.endDrag()
+        dragging = false
+        lastDragPoint = nil
+        DispatchQueue.main.async { [weak self] in
+            self?.drainDrop()
+            self?.render()
+        }
+    }
+
+    private func render() {
+        let trusted = AXIsProcessTrusted()
+        let description: String
+        switch mode {
+        case .restoring: description = "正在恢复原窗口…"
+        case .paused: description = message ?? (trusted ? "桌面管理已暂停" : "需要辅助功能权限")
+        case .active:
+            let count = assignments.ids.compactMap { $0 }.count
+            description = message ?? (applying ? "正在调整窗口…" : "\(count)/\(layout.rawValue) 个分区已使用")
+        }
+        let action: String
+        switch mode {
+        case .active: action = "暂停"
+        case .restoring: action = "恢复中"
+        case .paused: action = trusted ? "开始管理" : "授予权限"
+        }
+        statusAction?.title = mode == .active ? "暂停并恢复窗口" : action
+        statusAction?.isEnabled = mode != .restoring
+        restoreAction?.isHidden = mode != .paused || pendingRestore == 0 || !trusted
+        if spaceTransition != nil {
+            dropZones.hide()
+            splitDivider.hide()
+            shelf.hide()
+            return
+        }
+        if mode == .active, let area {
+            let frames = workspaceFrames(in: area)
+            dropZones.show(area: area, frames: frames, showsBorders: showsZoneBorders)
+            if layout == .two, let left = frames.first {
+                let byID = Dictionary(uniqueKeysWithValues: windows.map { ($0.id, $0) })
+                let ordered = visibleOrder.compactMap { byID[$0] }
+                let divider = toAccessibility(SplitDivider.frame(at: left.maxX, spanning: area))
+                let order = SplitDivider.order(among: ordered, panes: Set(assignments.ids.compactMap { $0 }),
+                                               divider: divider)
+                splitDivider.show(at: left.maxX, spanning: area, order: order)
+            } else {
+                splitDivider.hide()
+            }
+        } else {
+            dropZones.hide()
+            splitDivider.hide()
+        }
+        guard showShelf, let display, !dragging else { return }
+        shelf.show(on: display.visibleFrame)
+        shelf.update(
+            apps: apps, windows: windows, assignments: assignments, layout: layout,
+            status: description, active: mode == .active,
+            updating: applying || opening != nil || mode == .restoring, trusted: trusted
+        )
+    }
+}
