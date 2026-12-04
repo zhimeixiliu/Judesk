@@ -115,6 +115,39 @@ final class WindowAccess {
         }
     }
 
+    func protectShelf(
+        _ shelf: CGRect, on display: CGRect, maximumHeight: CGFloat, from candidates: [DeskWindow],
+        duringDrag: Bool, completion: @escaping () -> Void
+    ) {
+        queue.async {
+            defer { DispatchQueue.main.async(execute: completion) }
+            let onScreen = Dictionary(uniqueKeysWithValues: self.visibleWindows().map { (Int($0.id), $0) })
+            for candidate in candidates {
+                guard let number = candidate.windowNumber, let current = onScreen[number],
+                      current.pid == candidate.app.pid, !current.frame.intersection(shelf).isEmpty,
+                      !current.frame.insetBy(dx: -2, dy: -2).contains(display),
+                      let entry = self.entries.first(where: { $0.id == candidate.id }),
+                      self.attribute(entry.element, "AXFullScreen") as? Bool != true,
+                      let before = self.state(entry.element), !before.minimized,
+                      let target = before.frame.movedBelowShelf(shelf),
+                      let (position, _) = self.frameValues(target) else { continue }
+                let moved = AXUIElementSetAttributeValue(entry.element, kAXPositionAttribute as CFString, position)
+                guard moved == .success || moved == .cannotComplete else { continue }
+                if self.originals[entry.id] == nil { self.originals[entry.id] = (entry, before) }
+                guard !duringDrag else { continue }
+
+                if self.confirm({ self.state(entry.element)?.frame.minY ?? 0 >= shelf.maxY }) { continue }
+                var fitted = target
+                fitted.size.height = min(target.height, maximumHeight)
+                _ = self.setFrame(entry.element, fitted, allowSmaller: true, adaptPosition: true)
+                if let after = self.state(entry.element), after.frame.minY < shelf.maxY,
+                   after.frame.height != before.frame.height {
+                    _ = self.restore(entry, to: before)
+                }
+            }
+        }
+    }
+
     func restore(completion: @escaping (Int) -> Void) {
         queue.async {
             let remaining = self.restoreOriginals()

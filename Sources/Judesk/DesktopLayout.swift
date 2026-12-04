@@ -45,6 +45,13 @@ enum SplitDividerGeometry {
     }
 }
 
+extension CGRect {
+    func movedBelowShelf(_ shelf: CGRect) -> CGRect? {
+        guard !intersection(shelf).isEmpty else { return nil }
+        return offsetBy(dx: 0, dy: ceil(shelf.maxY) - minY)
+    }
+}
+
 struct DisplayState: Equatable {
     struct Display: Equatable {
         let id: UInt32?

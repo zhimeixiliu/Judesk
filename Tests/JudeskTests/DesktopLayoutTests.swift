@@ -2,6 +2,18 @@ import XCTest
 @testable import Judesk
 
 final class DesktopLayoutTests: XCTestCase {
+    func testFloatingWindowOverlappingShelfMovesDownWithoutChangingSize() {
+        let shelf = CGRect(x: 12, y: 36, width: 2536, height: 51)
+        let window = CGRect(x: 980, y: 48, width: 1200, height: 810)
+        XCTAssertEqual(window.movedBelowShelf(shelf), window.offsetBy(dx: 0, dy: 39))
+    }
+
+    func testFloatingWindowOutsideShelfIsLeftInPlace() {
+        let shelf = CGRect(x: 12, y: 36, width: 2536, height: 51)
+        XCTAssertNil(CGRect(x: 980, y: 87, width: 1200, height: 810).movedBelowShelf(shelf))
+        XCTAssertNil(CGRect(x: 2600, y: 48, width: 1200, height: 810).movedBelowShelf(shelf))
+    }
+
     func testTwoColumnDividerKeepsBothFramesJoinedAndFollowsTheDisplayWidth() {
         let wide = CGRect(x: 35, y: 95, width: 2560, height: 900)
         let narrow = CGRect(x: -20, y: 45, width: 1200, height: 750)

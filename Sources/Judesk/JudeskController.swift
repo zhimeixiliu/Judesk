@@ -29,6 +29,9 @@ final class JudeskController: NSObject, NSApplicationDelegate {
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
     private var mouseMonitor: Any?
+    private var externalDrag = false
+    private var protectingShelf = false
+    private var lastDragProtection: TimeInterval = -.infinity
     private var layout: DesktopLayout = .two
     private var twoColumnRatio: CGFloat = 0.5
     private var draggingSplit = false
@@ -105,10 +108,19 @@ final class JudeskController: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.displayChanged() }
         })
-        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+        observers.append(workspace.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
             MainActor.assumeIsolated {
-                let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
-                self?.selectSlot(at: point)
+                guard let self, self.shouldProtectShelf else { return }
+                self.refresh()
+            }
+        })
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+        ) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.handleExternalMouse(event)
             }
         }
 
@@ -332,6 +344,7 @@ final class JudeskController: NSObject, NSApplicationDelegate {
         let assigned = visible.filter { assignments.ids.contains($0.0) }.map { $0.1 }
         let anchors = assigned.isEmpty ? visible.map { $0.1 } : assigned
         spaceTransition = DesktopSpaceTransition(anchors: anchors, at: time)
+        externalDrag = false
         opening = nil
         queuedDrop = nil
         queuedReveal = nil
@@ -384,6 +397,7 @@ final class JudeskController: NSObject, NSApplicationDelegate {
         generation += 1
         let request = generation
         mode = .restoring
+        externalDrag = false
         spaceTransition = nil
         opening = nil
         queuedDrop = nil
@@ -536,6 +550,50 @@ final class JudeskController: NSObject, NSApplicationDelegate {
         )
         fill(&proposed, order: pool.fillOrder)
         apply(proposed, layout: layout, in: area, reason: .automatic(visibleToPark: pool.visibleToPark))
+        protectFloatingWindows(among: result.windows, duringDrag: externalDrag)
+    }
+
+    private var shouldProtectShelf: Bool {
+        mode == .active && layout == .two && appliedArea != nil && showShelf &&
+            spaceTransition == nil && !dragging && !draggingSplit && opening == nil
+    }
+
+    private func handleExternalMouse(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            externalDrag = false
+            let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
+            selectSlot(at: point)
+        case .leftMouseDragged:
+            guard shouldProtectShelf else { return }
+            externalDrag = true
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastDragProtection >= 0.06,
+                  let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+            lastDragProtection = now
+            protectFloatingWindows(among: windows.filter { $0.app.pid == pid }, duringDrag: true)
+        case .leftMouseUp:
+            guard externalDrag else { return }
+            externalDrag = false
+            refresh()
+        default:
+            break
+        }
+    }
+
+    private func protectFloatingWindows(among candidates: [DeskWindow], duringDrag: Bool) {
+        guard shouldProtectShelf, !applying, !protectingShelf, let screen = display, let area else { return }
+        let shelf = toAccessibility(WindowShelf.frame(in: screen.visibleFrame))
+        let candidates = candidates.filter { window in
+            window.onScreen && !assignments.ids.contains(window.id) &&
+                (duringDrag || window.frame.movedBelowShelf(shelf) != nil)
+        }
+        guard !candidates.isEmpty else { return }
+        protectingShelf = true
+        access.protectShelf(shelf, on: toAccessibility(screen.frame), maximumHeight: floor(area.height),
+                            from: candidates, duringDrag: duringDrag) { [weak self] in
+            self?.protectingShelf = false
+        }
     }
 
     private func fill(_ slots: inout SlotAssignments, order: [UUID]? = nil) {
