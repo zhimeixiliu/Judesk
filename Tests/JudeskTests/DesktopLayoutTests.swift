@@ -32,6 +32,16 @@ final class DesktopLayoutTests: XCTestCase {
         XCTAssertNil(SplitDividerGeometry.leftWidth(for: 0.5, in: 1600, minimumLeft: 801, minimumRight: 800))
     }
 
+    func testTwoColumnDropCanFitTheMeasuredWidthWithASharedDivider() throws {
+        let area = CGRect(x: 0, y: 87, width: 2560, height: 919)
+        let ratio = 909 / area.width
+        let width = try XCTUnwrap(SplitDividerGeometry.leftWidth(for: ratio, in: area.width, minimumLeft: 960))
+        let frames = DesktopLayout.two.frames(in: area, leftRatio: width / area.width)
+        XCTAssertEqual(frames[0], CGRect(x: 0, y: 87, width: 960, height: 919))
+        XCTAssertEqual(frames[1], CGRect(x: 960, y: 87, width: 1600, height: 919))
+        XCTAssertNil(SplitDividerGeometry.leftWidth(for: ratio, in: area.width, minimumLeft: 960, minimumRight: 1601))
+    }
+
     func testTwoColumnDividerStaysBehindOverlappingExternalWindows() {
         let app = RunningApp(pid: 1, name: "Test App", hidden: false)
         func window(_ number: Int, x: CGFloat, width: CGFloat) -> DeskWindow {

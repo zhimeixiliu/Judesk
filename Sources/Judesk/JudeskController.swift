@@ -698,10 +698,12 @@ final class JudeskController: NSObject, NSApplicationDelegate {
             attempt.widths.removeValue(forKey: incoming)
         }
         let splitResize = reason.requestedSplit != nil || reason.centersSplit
+        let adaptingDrop = choice == .two && incoming != nil
+        let requestedSplit = reason.requestedSplit ?? (adaptingDrop ? twoColumnRatio : nil)
         var splitRatio: CGFloat = reason.centersSplit ? 0.5 : twoColumnRatio
-        if let requested = reason.requestedSplit {
+        if let requested = requestedSplit {
             guard let width = allowedSplitWidth(requested, in: area, slots: proposed, minimums: attempt.widths) else {
-                message = "两侧窗口已达到最小宽度"
+                message = "两栏的最小宽度超过屏幕可用宽度"
                 render()
                 return
             }
@@ -722,14 +724,15 @@ final class JudeskController: NSObject, NSApplicationDelegate {
         let shelfTop = choice == .two && showShelf
             ? display.map { toAccessibility(WindowShelf.frame(in: $0.visibleFrame)).minY }
             : nil
-        let sameSplit = splitResize && layout == .two && appliedArea == area &&
-            arrangement.frames == twoColumnFrames(in: area)
+        let splitChanged = choice == .two && arrangement.frames != twoColumnFrames(in: area)
+        let reflowsSplit = splitResize || (adaptingDrop && splitChanged)
+        let sameSplit = splitResize && layout == .two && appliedArea == area && !splitChanged
         let placements = proposed.ids.enumerated().compactMap { index, id -> WindowPlacement? in
             guard !sameSplit, let id, let window = byID[id], !arrangement.hidden.contains(id) else { return nil }
-            if choice == .two, let incoming, incoming != id { return nil }
+            if adaptingDrop, !reflowsSplit, incoming != id { return nil }
             let frame = arrangement.frames[index]
             let goal = toAccessibility(arrangement.fitted.contains(id) ? frame.intersection(area) : frame)
-            if !splitResize && !window.minimized {
+            if !reflowsSplit && !window.minimized {
                 if window.frame.matchesPlacement(goal, tolerance: 1) { return nil }
                 if case .automatic = reason, assignments.ids[index] == id,
                    appliedArea == area, arrangement.viewport == viewport,
@@ -737,12 +740,13 @@ final class JudeskController: NSObject, NSApplicationDelegate {
                    shelfTop.map({ window.frame.fitsBehindShelf(in: goal, shelfTop: $0) }) == true { return nil }
             }
             return WindowPlacement(
-                id: id, frame: goal, detectsMinimumWidth: choice == .three || splitResize, shelfTop: shelfTop,
-                adaptsPosition: splitResize || (choice == .two && appliedArea != nil && appliedArea != area &&
-                                               assignments.ids.contains(id))
+                id: id, frame: goal, detectsMinimumWidth: choice == .three || splitResize || adaptingDrop,
+                shelfTop: shelfTop,
+                adaptsPosition: reflowsSplit || (choice == .two && appliedArea != nil && appliedArea != area &&
+                                                assignments.ids.contains(id))
             )
         }.sorted { lhs, rhs in
-            if splitResize {
+            if reflowsSplit {
                 return splitRatio > twoColumnRatio ? lhs.frame.minX > rhs.frame.minX : lhs.frame.minX < rhs.frame.minX
             }
             return lhs.id == focused && rhs.id != focused
@@ -754,7 +758,7 @@ final class JudeskController: NSObject, NSApplicationDelegate {
             incoming != nil && placement.id != incoming &&
             formerFrames.contains { $0.intersects(placement.frame.insetBy(dx: 4, dy: 4)) }
         }.map(\.id)
-        let growingWindows = splitResize && layout == .two
+        let growingWindows = reflowsSplit && layout == .two
             ? windowsCoveringReplacedWindows(placements, in: area, byID: byID) : []
         let displaced: [UUID]
         switch reason {
@@ -791,7 +795,7 @@ final class JudeskController: NSObject, NSApplicationDelegate {
                     self.commitLayout(choice)
                 }
                 if ratios != self.columnRatios { self.storeColumnRatios(ratios) }
-                if splitResize {
+                if reflowsSplit {
                     self.storeTwoColumnRatio(splitRatio)
                     self.message = nil
                     self.access.raiseWindows(growingWindows)
@@ -818,15 +822,19 @@ final class JudeskController: NSObject, NSApplicationDelegate {
                 if case .ratios = reason { self.message = nil }
             case let .failure(failure):
                 guard self.spaceTransition == nil else { return }
-                if let requested = reason.requestedSplit, let minimum = failure.requiredWidth,
+                if let requested = requestedSplit, let minimum = failure.requiredWidth,
                    !failure.restoring, AXIsProcessTrusted() {
                     var next = attempt
                     if minimum > (next.widths[failure.id] ?? 0), next.measured.insert(failure.id).inserted {
                         next.widths[failure.id] = minimum
-                        if self.allowedSplitWidth(requested, in: area, slots: proposed, minimums: next.widths) != nil {
-                            self.apply(proposed, layout: choice, in: area, reason: reason, retry: next)
+                        guard self.allowedSplitWidth(requested, in: area, slots: proposed,
+                                                     minimums: next.widths) != nil else {
+                            self.message = "两栏的最小宽度超过屏幕可用宽度"
+                            self.render()
                             return
                         }
+                        self.apply(proposed, layout: choice, in: area, reason: reason, retry: next)
+                        return
                     }
                 }
                 if choice == .three, !failure.restoring, AXIsProcessTrusted(),
