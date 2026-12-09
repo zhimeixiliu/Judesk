@@ -39,6 +39,7 @@ struct WindowPlacement {
     let frame: CGRect
     var detectsMinimumWidth = false
     var shelfTop: CGFloat?
+    var screenBottom: CGFloat?
     var adaptsPosition = false
 }
 
@@ -155,10 +156,11 @@ final class WindowAccess {
         }
     }
 
-    func raise(_ id: UUID, after peers: [UUID] = [], completion: @escaping (pid_t) -> Void) {
+    func raise(_ id: UUID, after peers: [UUID], restoresMinimized: Bool, completion: @escaping (pid_t) -> Void) {
         queue.async {
             guard let entry = self.entries.first(where: { $0.id == id }) else { return }
             self.raiseInOrder(peers)
+            if restoresMinimized { _ = self.setMinimized(entry.element, false) }
             let app = AXUIElementCreateApplication(entry.pid)
             AXUIElementSetAttributeValue(app, kAXFocusedWindowAttribute as CFString, entry.element)
             AXUIElementPerformAction(entry.element, kAXRaiseAction as CFString)
@@ -288,7 +290,7 @@ final class WindowAccess {
                 if replacing, before.minimized { waitUntilPresented(entry) }
                 changedSuccessfully = setFrame(
                     entry.element, target, allowSmaller: true, adaptPosition: replacing || placement?.adaptsPosition == true,
-                    shelfTop: placement?.shelfTop,
+                    shelfTop: placement?.shelfTop, screenBottom: placement?.screenBottom,
                     onWidthConstraint: placement?.detectsMinimumWidth == true ? { requiredWidth = $0 } : nil
                 )
             } else {
@@ -468,7 +470,7 @@ final class WindowAccess {
 
     private func setFrame(
         _ element: AXUIElement, _ target: CGRect, allowSmaller: Bool = false, adaptPosition: Bool = false,
-        shelfTop: CGFloat? = nil, onWidthConstraint: ((CGFloat) -> Void)? = nil
+        shelfTop: CGFloat? = nil, screenBottom: CGFloat? = nil, onWidthConstraint: ((CGFloat) -> Void)? = nil
     ) -> Bool {
         let tolerance: CGFloat = allowSmaller ? 1 : 14
         var actual = state(element)?.frame
@@ -499,6 +501,9 @@ final class WindowAccess {
         }
         if allowSmaller, let actual,
            actual.matchesPlacement(target) || actual.fitsInsidePlacement(target) { return true }
+        if let screenBottom, let actual, actual.fitsColumnWithExtraHeight(in: target, screenBottom: screenBottom) {
+            return true
+        }
         if adaptPosition, let actual, fitPinnedWindow(element, actual: actual, into: target, shelfTop: shelfTop) {
             return true
         }
@@ -619,6 +624,11 @@ extension CGRect {
         minX >= slot.minX - 4 && maxX <= slot.maxX + 4
             && minY >= shelfTop - 4 && minY < slot.minY - 4
             && maxY <= slot.maxY + 4 && maxY >= slot.minY + slot.height * 0.9
+    }
+
+    func fitsColumnWithExtraHeight(in slot: CGRect, screenBottom: CGFloat) -> Bool {
+        abs(minX - slot.minX) <= 4 && abs(maxX - slot.maxX) <= 4 && abs(minY - slot.minY) <= 4
+            && maxY > slot.maxY + 4 && maxY <= screenBottom + 4
     }
 
     func remainingPlacement(from point: CGPoint) -> CGRect? {

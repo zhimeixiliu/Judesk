@@ -33,6 +33,26 @@ struct ColumnRatios: Equatable {
             CGRect(x: area.minX + left, y: area.minY, width: right - left, height: area.height)
         }
     }
+
+    func resizingDivider(_ index: Int, to x: CGFloat, in viewport: ThreeColumnViewport,
+                         minimumWidths: [CGFloat]) -> ColumnRatios {
+        var widths = frames(in: viewport.area).map(\.width)
+        let left = viewport.frames[index]
+        let right = index + 1
+        let requested = (x - left.minX).rounded()
+        guard requested != left.width else { return self }
+
+        let minimumPane = min(160, floor(viewport.area.width / 3))
+        let minimumLeft = min(widths[index], max(minimumPane, ceil(minimumWidths[index])))
+        let minimumRight = min(widths[right], max(minimumPane, ceil(minimumWidths[right])))
+        let total = widths[index] + widths[right]
+        let adjusted = min(max(requested, minimumLeft), total - minimumRight)
+        guard adjusted != widths[index], max(adjusted, minimumWidths[index]) != left.width else { return self }
+
+        widths[index] = adjusted
+        widths[right] = total - adjusted
+        return ColumnRatios(widths.map { Double($0) }) ?? self
+    }
 }
 
 struct ThreeColumnViewport: Equatable {

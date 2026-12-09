@@ -20,7 +20,7 @@ final class WindowShelf {
         let app: String
         let caption: String
         let assigned: Bool
-        let enabled: Bool
+        let help: String?
 
         var isWindow: Bool {
             if case .window = target { return true }
@@ -166,21 +166,30 @@ final class WindowShelf {
     func update(
         apps: [RunningApp], windows: [DeskWindow], assignments: SlotAssignments,
         layout: DesktopLayout, status: String,
-        active: Bool, updating: Bool, trusted: Bool
+        allowsPlacement: Bool, allowsSwitching: Bool, updating: Bool, trusted: Bool
     ) {
         statusLabel.stringValue = status
         statusLabel.toolTip = status
         layoutPicker.selectedSegment = layout.rawValue - 2
         layoutPicker.isEnabled = !updating
         let grouped = Dictionary(grouping: windows, by: \.app.pid)
+        let help: String? = if !allowsSwitching {
+            nil
+        } else if allowsPlacement {
+            "单击显示窗口，拖到分区可替换，右键可分栏或退出应用"
+        } else {
+            "单击显示或打开窗口，右键可退出应用"
+        }
         let appItems = apps.flatMap { app -> [Item] in
-            let candidates = (grouped[app.pid] ?? []).filter { $0.supportsPlacement && !$0.app.hidden }.sorted {
+            let candidates = (grouped[app.pid] ?? []).filter {
+                !$0.app.hidden && (!allowsPlacement || $0.supportsPlacement)
+            }.sorted {
                 if $0.title == $1.title { return $0.id.uuidString < $1.id.uuidString }
                 return $0.title.localizedStandardCompare($1.title) == .orderedAscending
             }
             if candidates.isEmpty {
                 return [Item(pid: app.pid, target: .application(app.pid), app: app.name,
-                             caption: "打开窗口", assigned: false, enabled: active)]
+                             caption: "打开窗口", assigned: false, help: help)]
             }
             return candidates.map { candidate in
                 let index = assignments.ids.firstIndex(of: candidate.id)
@@ -189,7 +198,7 @@ final class WindowShelf {
                 let caption = [label, detail].compactMap { $0 }.joined(separator: " · ")
                 return Item(pid: app.pid, target: .window(candidate.id), app: app.name,
                             caption: caption.isEmpty ? "窗口" : caption, assigned: index != nil,
-                            enabled: active)
+                            help: help)
             }
         }
         let next = appItems.filter(\.isWindow) + appItems.filter { !$0.isWindow }
@@ -207,7 +216,7 @@ final class WindowShelf {
             let icon = NSRunningApplication(processIdentifier: item.pid)?.icon
             let chip = WindowChip(
                 target: item.target, isWindow: item.isWindow, name: item.app, caption: item.caption,
-                icon: icon, assigned: item.assigned, enabled: item.enabled
+                icon: icon, assigned: item.assigned, help: item.help
             )
             chip.onTracking = { [weak self] tracking in self?.trackingMouse = tracking }
             chip.onBegin = { [weak self] target in self?.onStartDrag?(target) ?? false }
@@ -262,9 +271,9 @@ private final class WindowChip: NSView {
     private var down: CGPoint?
     private var isDragging = false
 
-    init(target: ShelfTarget, isWindow: Bool, name: String, caption: String, icon: NSImage?, assigned: Bool, enabled: Bool) {
+    init(target: ShelfTarget, isWindow: Bool, name: String, caption: String, icon: NSImage?, assigned: Bool, help: String?) {
         self.target = target
-        self.enabled = enabled
+        enabled = help != nil
         super.init(frame: .zero)
 
         wantsLayer = true
@@ -305,13 +314,12 @@ private final class WindowChip: NSView {
             content.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
 
-        let help = "单击显示窗口，右键选择分栏，也可拖到分区"
-        toolTip = "\(name) · \(caption)" + (enabled ? "\n\(help)" : "")
+        toolTip = "\(name) · \(caption)" + (help.map { "\n\($0)" } ?? "")
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel("\(name)，\(caption)")
         setAccessibilityEnabled(enabled)
-        if enabled { setAccessibilityHelp(help) }
+        setAccessibilityHelp(help)
     }
 
     required init?(coder: NSCoder) { nil }

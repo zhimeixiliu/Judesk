@@ -119,6 +119,16 @@ final class DesktopLayoutTests: XCTestCase {
         XCTAssertFalse(CGRect(x: 1280, y: 37, width: 1280, height: 700).fitsBehindShelf(in: slot, shelfTop: 36))
     }
 
+    func testWindowWithConstrainedHeightMustStillFitTheResizedColumnWidth() {
+        let slot = CGRect(x: 723, y: 87, width: 1197, height: 919)
+        let tall = CGRect(x: 723, y: 87, width: 1197, height: 976)
+        let oldColumn = CGRect(x: 640, y: 87, width: 1280, height: 976)
+        XCTAssertTrue(tall.fitsColumnWithExtraHeight(in: slot, screenBottom: 1080))
+        XCTAssertFalse(oldColumn.fitsColumnWithExtraHeight(in: slot, screenBottom: 1080))
+        XCTAssertFalse(tall.offsetBy(dx: 0, dy: -40).fitsColumnWithExtraHeight(in: slot, screenBottom: 1080))
+        XCTAssertFalse(tall.fitsColumnWithExtraHeight(in: slot, screenBottom: 1040))
+    }
+
     func testDropAcceptsTheWholePartitionAndResolvesSharedBoundaries() {
         let area = CGRect(x: 20, y: 70, width: 1000, height: 800)
         XCTAssertEqual(DesktopLayout.two.dropSlot(at: CGPoint(x: 20, y: 70), in: area), 0)
@@ -269,6 +279,22 @@ final class DesktopLayoutTests: XCTestCase {
         )
         XCTAssertEqual(pool.visibleToPark, [visible])
         XCTAssertEqual(pool.fillOrder, [visible, parked])
+    }
+
+    func testThreeColumnPollingLeavesImagePreviewFloatingAboveItsManagedApp() {
+        let main = WindowChoice(id: UUID(), app: 42)
+        let preview = WindowChoice(id: UUID(), app: main.app)
+        let anotherApp = WindowChoice(id: UUID(), app: 43)
+        let parked = WindowChoice(id: UUID(), app: main.app)
+        var slots = SlotAssignments(count: 3)
+        slots.place(main.id, into: 0)
+
+        let floating = slots.floatingWindowsFromAssignedApps(in: [preview, main, anotherApp])
+        XCTAssertEqual(floating, [preview.id])
+        let pool = AutomaticWindowPool(layout: .three, visible: [preview.id, main.id, anotherApp.id],
+                                       parked: [parked.id], startupWindows: nil, floating: floating)
+        XCTAssertEqual(pool.visibleToPark, [main.id, anotherApp.id])
+        XCTAssertEqual(pool.fillOrder, [main.id, anotherApp.id, parked.id])
     }
 
     func testPollingPreservesReplacedWindowsBehindTheCurrentOccupant() {

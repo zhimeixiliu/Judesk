@@ -29,7 +29,12 @@ enum DesktopLayout: Int, CaseIterable {
     }
 
     func dropSlot(at point: CGPoint, in area: CGRect) -> Int? {
-        frames(in: area).firstIndex { $0.contains(point) }
+        Self.slot(at: point, in: area, frames: frames(in: area))
+    }
+
+    static func slot(at point: CGPoint, in area: CGRect, frames: [CGRect]) -> Int? {
+        guard area.contains(point) else { return nil }
+        return frames.firstIndex { $0.contains(point) }
     }
 }
 
@@ -86,9 +91,10 @@ struct AutomaticWindowPool {
 
     init(
         layout: DesktopLayout, visible: [UUID], parked: [UUID], startupWindows: Set<UUID>?,
-        replaced: Set<UUID> = []
+        replaced: Set<UUID> = [], floating: Set<UUID> = []
     ) {
-        let candidates = visible.filter { !replaced.contains($0) }
+        let excluded = replaced.union(floating)
+        let candidates = visible.filter { !excluded.contains($0) }
         switch layout {
         case .two:
             visibleToPark = startupWindows.map { initial in candidates.filter(initial.contains) } ?? []
@@ -96,7 +102,7 @@ struct AutomaticWindowPool {
             visibleToPark = candidates
         }
         let visibleIDs = Set(visible)
-        fillOrder = visibleToPark + parked.filter { !visibleIDs.contains($0) && !replaced.contains($0) }
+        fillOrder = visibleToPark + parked.filter { !visibleIDs.contains($0) && !excluded.contains($0) }
     }
 }
 
@@ -121,6 +127,12 @@ struct SlotAssignments: Equatable {
             ids[source] = nil
         }
         ids[index] = id
+    }
+
+    func floatingWindowsFromAssignedApps(in windows: [WindowChoice]) -> Set<UUID> {
+        let assigned = Set(ids.compactMap { $0 })
+        let managedApps = Set(windows.lazy.filter { assigned.contains($0.id) }.map(\.app))
+        return Set(windows.lazy.filter { !assigned.contains($0.id) && managedApps.contains($0.app) }.map(\.id))
     }
 
     mutating func fill(from candidates: [WindowChoice], preferred: [WindowChoice] = []) {

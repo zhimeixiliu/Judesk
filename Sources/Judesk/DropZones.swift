@@ -44,7 +44,7 @@ final class DropZones {
         content.highlighted = slot(at: point)
     }
 
-    func slot(at point: CGPoint) -> Int? {
+    private func slot(at point: CGPoint) -> Int? {
         guard panel.isVisible, content.isDragging else { return nil }
         let local = content.convert(panel.convertPoint(fromScreen: point), from: nil)
         return content.dropSlot(at: local)
@@ -63,8 +63,7 @@ private final class DropView: NSView {
     }
 
     func dropSlot(at point: CGPoint) -> Int? {
-        guard bounds.contains(point) else { return nil }
-        return frames.firstIndex { $0.contains(point) }
+        DesktopLayout.slot(at: point, in: bounds, frames: frames)
     }
 
     func update(frames: [CGRect], showsBorders: Bool) {

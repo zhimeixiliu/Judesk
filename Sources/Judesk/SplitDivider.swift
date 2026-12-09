@@ -25,7 +25,7 @@ final class SplitDivider {
     }
 
     init() {
-        panel.title = "Judesk 二栏分隔线"
+        panel.title = "Judesk 分隔线"
         panel.level = .normal
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenNone, .ignoresCycle]
         panel.hidesOnDeactivate = false
